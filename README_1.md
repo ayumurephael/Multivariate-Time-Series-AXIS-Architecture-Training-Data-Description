@@ -746,223 +746,21 @@ fact_check.choice_answer
 
 因此不能因为行中存有 `causal_graph` 就声称“当前模型推理已知真实 DAG”。
 
----
 
-## 15. 多变量 AXIS 的推荐输入和输出
 
-### 15.1 阶段 A：异常检测/窗口提议
 
-输入：
-
-```text
-X              float [B,T,C]
-time_mask      bool  [B,T]
-channel_mask   bool  [B,C]
-```
-
-可选：
-
-```text
-external_graph        # 仅部署时确实已知
-channel_metadata      # 不含真值关系
-```
-
-输出：
-
-```text
-anomaly_score         float [B,T,C] 或 [B,T]
-window_proposals      [start,end,score]
-channel_scores        float [B,C]
-```
-
-监督：
-
-```text
-series.labels         [B,T,C]
-窗口是否异常
-affected channel mask [B,C]
-```
 
 不要把 qtrain 的两个 frame 当成两条独立检测器样本；它们共享同一窗口。
 
-### 15.2 阶段 B：oracle-window QA
 
-输入建议：
 
-```text
-完整或裁剪后的观测序列 X
-target_interval 或 window mask
-time_mask / channel_mask
-question tokens
-choice tokens（choice 时）
-可选高亮图或 AXIS encoder hints
-```
 
-推荐保留完整序列上下文并用 window mask 标目标区间，因为题目和图像生成时使用了窗口前后上下文。若只输入裁剪窗口，应把它单独定义为 ablation。
-
-输出主任务：
-
-```text
-choice    → A/B/C/D + 简短解释
-judgment  → Yes/No + 简短解释
-open      → 决策、证据、解释
-```
-
-辅助结构化头：
-
-```text
-is_anomalous
-root_cause_channel / root mask
-affected_channels mask
-anomaly_type
-anomaly_scope
-```
-
-正常窗口的 root/type/scope 应使用空值 mask，而不是创建字符串 `"none"` 类别。
-
-### 15.3 阶段 C：端到端真实推理
-
-端到端模型不能假设 `target_interval` 已知：
-
-```text
-完整序列
-→ 检测器提出窗口
-→ 对每个候选窗口生成 AXIS hints
-→ QA 模型回答
-```
-
-应分别报告：
-
-- `oracle-window`：使用真值窗口，测问答能力；
-- `predicted-window`：使用检测器窗口，测完整系统；
-- 窗口召回失败会如何传递到 QA。
-
-只报告 oracle-window 不能证明模型具备完整异常发现能力。
 
 ---
 
-## 16. 推荐训练目标
+## 15. 评测设计
 
-一个可操作的多任务损失：
-
-\[
-\mathcal{L}=
-\lambda_{det}\mathcal{L}_{det}
-\lambda_{root}\mathcal{L}_{root}
-\lambda_{aff}\mathcal{L}_{affected}
-\lambda_{type}\mathcal{L}_{type}
-\lambda_{scope}\mathcal{L}_{scope}
-\lambda_{qa}\mathcal{L}_{text}
-\lambda_{fmt}\mathcal{L}_{format}
-\lambda_{cons}\mathcal{L}_{consistency}
-\]
-
-其中：
-
-- `L_det`：时间×通道检测；
-- `L_root`：根因通道；
-- `L_affected`：多标签受影响通道；
-- `L_type`：异常类型；
-- `L_scope`：node/edge/subgraph；
-- `L_text`：教师答案 next-token；
-- `L_format`：choice/judgment/open 格式；
-- `L_consistency`：文本决策与结构化头一致。
-
-训练顺序建议：
-
-1. 用基础序列/去重窗口训练时序编码器；
-2. 用结构化真值训练检测、根因、affected、type、scope；
-3. 用有教师答案且通过审计的问题训练文本回答；
-4. 混合 regular 和 hard 做 curriculum；
-5. 最后加入模型自己提出的窗口做 exposure，减少 oracle-window 依赖。
-
----
-
-## 17. 训练前统一 manifest
-
-推荐每条可训练问题至少保存：
-
-```json
-{
-  "split": "train",
-  "block_name": "...",
-  "sample_id": "...",
-  "base_sample_id": "...",
-  "question_pair_id": "...",
-  "bank": "regular",
-  "frame": "anomaly_frame",
-  "answer_type": "choice",
-  "question_family": "affected_scope",
-  "question_path": "...",
-  "question_row": 14,
-  "teacher_path": "...",
-  "teacher_row": 14,
-  "has_teacher": true,
-  "teacher_nonempty": true,
-  "label_audit_status": "pass"
-}
-```
-
-对齐顺序：
-
-1. 优先直接读取 part4 的完整 `teacher_gpt55.jsonl`；
-2. 用 `sample_id` 与 qtrain 问题核对；
-3. 再核对 `question_id`、`question_pair_id` 和题干哈希；
-4. 不要跨目录只按行号拼接；
-5. 不要仅靠问题字符串全局 join；
-6. 精简 `.answers.jsonl` 只作辅助，因为没有稳定 ID。
-
-重复处理：
-
-- 同一 `sample_id`、答案完全相同：保留一条并记录来源；
-- 同一 `sample_id`、答案不同：放入冲突表；
-- 教师空答案：不能进入文本 SFT；
-- 问题有而教师无：可用于结构化监督或留作未标注问题；
-- 教师有而问题键无法匹配：隔离，不做位置猜测。
-
----
-
-## 18. 答案审计规则
-
-### 18.1 choice
-
-必须同时检查：
-
-- 选项是否恰好 A～D；
-- `choice_answer` 指向的选项语义是否符合结构化真值；
-- 教师第一行是否为 `Answer: [A-D]`；
-- 教师字母与规则字母是否一致；
-- 教师解释是否支持所选选项。
-
-不一致时不能简单规定“教师永远正确”或“规则永远正确”。
-
-### 18.2 judgment
-
-从教师第一行解析 Yes/No，再检查题干的肯定/否定方向。禁止使用：
-
-```text
-is_anomalous=true  → Yes
-is_anomalous=false → No
-```
-
-这种机械映射。
-
-### 18.3 open
-
-检查：
-
-- 是否含三个要求的 section；
-- Decision 是否与窗口真值一致；
-- 是否直接回答 family 的具体问题；
-- 根因/affected/type 是否与 `fact_check` 一致；
-- 是否声称学生不可见的反事实为“观测证据”；
-- 时间位置是否使用全局坐标。
-
----
-
-## 19. 评测设计
-
-### 19.1 part1 开发评测分布
+### 15.1 part1 开发评测分布
 
 | 指标 | 数量 |
 |---|---:|
@@ -974,36 +772,7 @@ is_anomalous=false → No
 
 这对应 500 条基础序列、1,000 个窗口、2,000 道题。1000 个窗口中异常/正常各 500。
 
-### 19.2 结构化指标
 
-- time-point AUROC/AUPRC；
-- channel-level affected F1；
-- window recall/precision/IoU；
-- root cause top-1/top-k；
-- anomaly type accuracy/macro-F1；
-- scope accuracy。
-
-### 19.3 问答指标
-
-- choice accuracy：仅在审计后 canonical label 上；
-- judgment accuracy；
-- open 的 anomaly decision accuracy；
-- root/affected/type 抽取 F1；
-- explanation factual consistency；
-- frame robustness：同一窗口两个 frame 的结构化结论应一致；
-- regular/hard、family、真假、scope、异常类型分组结果。
-
-### 19.4 图输入实验
-
-至少分开：
-
-```text
-graph_free
-provided_graph
-oracle_graph
-```
-
-不得把 oracle graph 的提升写成现实推理能力提升。
 
 ---
 
@@ -1022,39 +791,4 @@ oracle_graph
 11. **旧 validator 兼容**：部分旧代码要求 `evidence_card`，而正式问题导出可能没有；应从观测重算或修改 loader，不能用真值回填。
 12. **归一化泄漏**：不可用 `normal_series` 计算测试归一化统计。
 
----
-
-## 21. 最小可执行工作流
-
-```text
-1. 解压 qtrain 8 包
-2. 扫描 62 个问题块，生成 question manifest
-3. 扫描 part4，按 sample_id 建 teacher index
-4. 去重并输出 conflict / empty / unmatched 报告
-5. 按 base_sample_id 固定 train/val
-6. 保留 part1 question_eval 为 dev_eval
-7. 全量审计 choice 字母和 judgment 首行
-8. 生成学生可见 input，不含 labels/normal/truth
-9. 先训时序与结构化头，再训文本回答
-10. 分别评估 oracle-window 与 predicted-window
-11. 分别报告 graph-free 与 oracle/provided graph
-12. 保存最终 manifest、统计和代码版本
-```
-
-推荐输出目录：
-
-```text
-prepared/
-├── train_manifest.jsonl
-├── val_manifest.jsonl
-├── dev_manifest.jsonl
-├── teacher_conflicts.jsonl
-├── teacher_unmatched.jsonl
-├── teacher_empty.jsonl
-├── choice_label_audit.jsonl
-├── judgment_label_audit.jsonl
-├── dataset_statistics.json
-└── provenance.json
-```
-
-只有完成 manifest、对齐、去重和标签审计后，76,999 道题才应被视为可控的数据资产，而不是“把全部 JSONL 拼起来就能训练”的现成表。
+## 
